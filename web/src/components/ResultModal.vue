@@ -10,19 +10,24 @@ const props = defineProps({
   loading: { type: Boolean, default: false },
   isLoggedIn: { type: Boolean, default: false },
   hasNext: { type: Boolean, default: false },
+  showStats: { type: Boolean, default: false },
   title: { type: String, default: '' },
   categoryName: { type: String, default: '' },
   metric: { type: String, default: 'wpm' },
+  unitLabel: { type: String, default: '' },
 });
 
-const emit = defineEmits(['retry', 'next', 'close', 'login', 'leaderboard']);
+const emit = defineEmits(['retry', 'next', 'close', 'login', 'leaderboard', 'stats']);
 
 const primaryValue = computed(() => {
   if (!props.result) return 0;
   return props.metric === 'cpm' ? props.result.cpm : props.result.wpm;
 });
 
-const unit = computed(() => (props.metric === 'cpm' ? '字 / 分钟' : 'WPM'));
+const unit = computed(() => {
+  if (props.unitLabel) return props.unitLabel;
+  return props.metric === 'cpm' ? '字 / 分钟' : 'WPM';
+});
 const accuracy = computed(() => (props.result ? props.result.accuracy.toFixed(1) : '0.0'));
 
 function onEnter(event) {
@@ -118,9 +123,14 @@ onUnmounted(() => window.removeEventListener('keydown', onEnter));
             <span>{{ hasNext ? '进入下一关' : '完成本次练习' }}</span>
           </p>
 
-          <button class="board-link" type="button" @click="emit('leaderboard')">
-            查看排行榜 <AppIcon name="arrow-right" :size="14" />
-          </button>
+          <div class="result-links">
+            <button class="board-link" type="button" @click="emit('leaderboard')">
+              查看排行榜 <AppIcon name="arrow-right" :size="14" />
+            </button>
+            <button v-if="showStats" class="board-link" type="button" @click="emit('stats')">
+              键位统计 <AppIcon name="chart" :size="14" />
+            </button>
+          </div>
         </div>
       </div>
     </Transition>
@@ -325,12 +335,20 @@ onUnmounted(() => window.removeEventListener('keydown', onEnter));
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin-top: 16px;
   border: 0;
   background: transparent;
   color: var(--faint);
   font-size: 12.5px;
   transition: color 0.2s ease;
+}
+
+.result-links {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin-top: 16px;
 }
 
 .board-link:hover {

@@ -1177,6 +1177,16 @@ const RANDOM_KEY_LEVELS = [
     difficulty: 4,
     text: 'a1; b2, c3. d4/ e5= f6- g7; h8, i9.',
   },
+  {
+    id: 'keys-sprint',
+    category: 'keys',
+    index: 16,
+    title: '找键反应',
+    description:
+      '屏幕一次只出现一个字符，用最快速度找到对应键位。可自定义大小写、数字、符号、出现方式与字符数。',
+    difficulty: 3,
+    text: 'asdf jkl;',
+  },
 ];
 
 // ================= 组装 =================

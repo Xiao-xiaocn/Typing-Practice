@@ -175,6 +175,7 @@ router.delete(
       await trx('results').where({ user_id: id }).delete();
       await trx('texts').where({ user_id: id }).delete();
       await trx('plans').where({ user_id: id }).delete();
+      await trx('key_stats').where({ user_id: id }).delete();
       await trx('users').where({ id }).delete();
     });
     res.json({ ok: true });

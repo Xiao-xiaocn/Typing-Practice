@@ -302,6 +302,16 @@ Authorization: Bearer <token>
 | POST | `/api/plans` | 新建计划（最多 20 个关卡） |
 | DELETE | `/api/plans/:id` | 删除计划 |
 
+### 键位统计（需登录）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/key-stats` | 我的键位统计 |
+| POST | `/api/key-stats` | 增量同步键位统计 |
+| DELETE | `/api/key-stats` | 清空我的键位统计 |
+
+`POST` 请求体示例：`{ "stats": [{ "key": "a", "correct": 12, "errors": 1, "totalMs": 2400 }] }`。服务端按 `user_id + key_char` 累加正确次数、错误次数与反应总时长；未登录时统计保存在浏览器本地。
+
 ### 管理后台（需管理员）
 
 | 方法 | 路径 | 说明 |

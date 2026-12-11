@@ -1,11 +1,12 @@
 <script setup>
-import { computed, nextTick, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onUnmounted, reactive, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '../components/AppIcon.vue';
 import KeyBoard from '../components/KeyBoard.vue';
 import TypingText from '../components/TypingText.vue';
 import ShuangpinBoard from '../components/ShuangpinBoard.vue';
 import ResultModal from '../components/ResultModal.vue';
+import AppModal from '../components/AppModal.vue';
 import { api } from '../api';
 import { useAuthStore } from '../stores/auth';
 import { useSettingsStore } from '../stores/settings';
@@ -42,8 +43,51 @@ const engBoardRef = ref(null);
 let timerId = null;
 let startTs = 0;
 
+// ===== 找键反应模式 =====
+const SPRINT_SETTINGS_KEY = 'keyflow_sprint_settings_v1';
+const SPRINT_STATS_KEY = 'keyflow_sprint_stats_v1';
+const SPRINT_PENDING_KEY = 'keyflow_sprint_pending_v1';
+const SPRINT_KEY_SETS = {
+  lower: 'abcdefghijklmnopqrstuvwxyz',
+  upper: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+  digits: '0123456789',
+  symbols: '`~!@#$%^&*()-_=+[]{};:\'",.<>/?\\|',
+};
+
+function loadSprintSettings() {
+  const defaults = { lower: true, upper: false, digits: true, symbols: false, mode: 'random', count: 30 };
+  try {
+    const parsed = JSON.parse(localStorage.getItem(SPRINT_SETTINGS_KEY) || 'null');
+    if (!parsed || typeof parsed !== 'object') return defaults;
+    return {
+      lower: Boolean(parsed.lower),
+      upper: Boolean(parsed.upper),
+      digits: Boolean(parsed.digits),
+      symbols: Boolean(parsed.symbols),
+      mode: ['random', 'unique', 'full'].includes(parsed.mode) ? parsed.mode : 'random',
+      count: Math.min(200, Math.max(10, Math.round(Number(parsed.count) || 30))),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+const sprintText = ref('');
+const sprintSetupOpen = ref(false);
+const sprintStarted = ref(false);
+const sprintFocusMode = ref(false);
+const sprintWrong = ref(false);
+const sprintStatsOpen = ref(false);
+const sprintSettings = reactive(loadSprintSettings());
+const keyStats = ref({});
+const sprintReactionTotal = ref(0);
+const sprintReactionCount = ref(0);
+let charShownAt = 0;
+let sprintWrongTimer = null;
+
 const isCustom = computed(() => route.name === 'custom-practice');
-const chars = computed(() => Array.from(session.value?.text || ''));
+const isKeySprint = computed(() => session.value?.level?.id === 'keys-sprint');
+const chars = computed(() => Array.from(isKeySprint.value ? sprintText.value : session.value?.text || ''));
 const index = computed(() => typed.value.length);
 
 const IME_MAX_LINE = 28;
@@ -136,6 +180,414 @@ const activeLineWrong = computed(() => {
   return typed.value.slice(line.start, line.end).filter((item) => !item.correct).length;
 });
 
+// ===== 找键反应 · 设置与统计 =====
+const sprintStatsStorageKey = () => `${SPRINT_STATS_KEY}:${auth.user?.id || 'guest'}`;
+const sprintPendingStorageKey = () => `${SPRINT_PENDING_KEY}:${auth.user?.id || 'guest'}`;
+const pendingStats = ref({});
+let statsSyncTimer = null;
+let statsFlushPromise = null;
+
+function normalizeStats(raw) {
+  if (!raw || typeof raw !== 'object') return {};
+  const result = {};
+  for (const [char, value] of Object.entries(raw)) {
+    const correct = Math.max(0, Math.round(Number(value?.correct) || 0));
+    const errors = Math.max(0, Math.round(Number(value?.errors) || 0));
+    const totalMs = Math.max(0, Math.round(Number(value?.totalMs) || 0));
+    if (correct + errors > 0) result[char] = { correct, errors, totalMs };
+  }
+  return result;
+}
+
+function loadStatsFrom(key) {
+  try {
+    return normalizeStats(JSON.parse(localStorage.getItem(key) || 'null'));
+  } catch {
+    return {};
+  }
+}
+
+function persistStatsTo(key, value) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* ignore */
+  }
+}
+
+function loadKeyStats() {
+  return loadStatsFrom(sprintStatsStorageKey());
+}
+
+function loadPendingStats() {
+  return loadStatsFrom(sprintPendingStorageKey());
+}
+
+function persistKeyStats() {
+  persistStatsTo(sprintStatsStorageKey(), keyStats.value);
+}
+
+function persistPendingStats() {
+  persistStatsTo(sprintPendingStorageKey(), pendingStats.value);
+}
+
+function mergeStats(base, extra) {
+  const result = {};
+  for (const source of [base, extra]) {
+    for (const [char, value] of Object.entries(source || {})) {
+      const current = result[char] || { correct: 0, errors: 0, totalMs: 0 };
+      result[char] = {
+        correct: current.correct + (Number(value.correct) || 0),
+        errors: current.errors + (Number(value.errors) || 0),
+        totalMs: current.totalMs + (Number(value.totalMs) || 0),
+      };
+    }
+  }
+  return result;
+}
+
+function subtractStats(current, sent) {
+  const next = {};
+  for (const [char, stat] of Object.entries(current || {})) {
+    const used = sent[char];
+    if (!used) {
+      next[char] = stat;
+      continue;
+    }
+    const remain = {
+      correct: Math.max(0, stat.correct - used.correct),
+      errors: Math.max(0, stat.errors - used.errors),
+      totalMs: Math.max(0, stat.totalMs - used.totalMs),
+    };
+    if (remain.correct || remain.errors || remain.totalMs) next[char] = remain;
+  }
+  return next;
+}
+
+async function refreshKeyStats() {
+  if (!auth.isLoggedIn) {
+    pendingStats.value = {};
+    keyStats.value = loadKeyStats();
+    return;
+  }
+  pendingStats.value = loadPendingStats();
+  try {
+    const data = await api('/key-stats');
+    const serverStats = data?.stats && typeof data.stats === 'object' ? data.stats : {};
+    keyStats.value = mergeStats(serverStats, pendingStats.value);
+  } catch {
+    keyStats.value = { ...pendingStats.value };
+  }
+}
+
+function scheduleStatsSync() {
+  if (statsSyncTimer) return;
+  statsSyncTimer = window.setTimeout(() => {
+    statsSyncTimer = null;
+    flushPendingStats();
+  }, 900);
+}
+
+function flushPendingStats() {
+  if (!auth.isLoggedIn) return Promise.resolve();
+  if (statsFlushPromise) return statsFlushPromise;
+  const entries = Object.entries(pendingStats.value).filter(
+    ([, stat]) => stat.correct || stat.errors || stat.totalMs
+  );
+  if (!entries.length) return Promise.resolve();
+
+  const userId = auth.user?.id;
+  const pendingKey = sprintPendingStorageKey();
+  const snapshot = Object.fromEntries(entries.map(([char, stat]) => [char, { ...stat }]));
+
+  statsFlushPromise = (async () => {
+    try {
+      await api('/key-stats', {
+        method: 'POST',
+        body: { stats: entries.map(([char, stat]) => ({ key: char, ...stat })) },
+      });
+      if (auth.user?.id !== userId) {
+        // 同步期间账号已切换：只清理旧账号的本地待同步数据
+        persistStatsTo(pendingKey, subtractStats(loadStatsFrom(pendingKey), snapshot));
+        return;
+      }
+      pendingStats.value = subtractStats(pendingStats.value, snapshot);
+      persistPendingStats();
+    } catch {
+      /* 保留待同步数据，下次输入时重试 */
+    } finally {
+      statsFlushPromise = null;
+    }
+  })();
+  return statsFlushPromise;
+}
+
+const keyStatList = computed(() =>
+  Object.entries(keyStats.value)
+    .map(([char, stat]) => {
+      const attempts = stat.correct + stat.errors;
+      return {
+        char,
+        attempts,
+        correct: stat.correct,
+        errors: stat.errors,
+        accuracy: attempts ? Math.round((stat.correct / attempts) * 100) : 0,
+        avgMs: stat.correct ? Math.round(stat.totalMs / stat.correct) : 0,
+      };
+    })
+    .filter((item) => item.attempts > 0)
+    .sort((a, b) => a.accuracy - b.accuracy || b.avgMs - a.avgMs)
+);
+
+const weakKeys = computed(() => keyStatList.value.slice(0, 8));
+const totalKeyAttempts = computed(() =>
+  keyStatList.value.reduce((sum, item) => sum + item.attempts, 0)
+);
+const overallKeyAccuracy = computed(() => {
+  if (!totalKeyAttempts.value) return 100;
+  const correct = keyStatList.value.reduce((sum, item) => sum + item.correct, 0);
+  return Math.round((correct / totalKeyAttempts.value) * 1000) / 10;
+});
+
+function selectedSprintPool() {
+  const pool = [];
+  if (sprintSettings.lower) pool.push(...SPRINT_KEY_SETS.lower);
+  if (sprintSettings.upper) pool.push(...SPRINT_KEY_SETS.upper);
+  if (sprintSettings.digits) pool.push(...SPRINT_KEY_SETS.digits);
+  if (sprintSettings.symbols) pool.push(...SPRINT_KEY_SETS.symbols);
+  return pool;
+}
+
+const sprintPoolSize = computed(() => selectedSprintPool().length || SPRINT_KEY_SETS.lower.length);
+const sprintModeNote = computed(() => {
+  if (sprintSettings.mode === 'unique') return '先打乱全部选中键位，全部出现后再重新洗牌';
+  if (sprintSettings.mode === 'full') return '每个字符完全独立随机，可能出现连续同一个键';
+  return '每个字符独立随机，避免连续出现同一个键';
+});
+
+function shuffleChars(items) {
+  const list = [...items];
+  for (let i = list.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+function buildSprintText(pool, mode, count) {
+  const result = [];
+  if (mode === 'unique') {
+    let bag = [];
+    while (result.length < count) {
+      if (!bag.length) {
+        bag = shuffleChars(pool);
+        if (result.length && bag.length > 1 && bag[0] === result[result.length - 1]) {
+          [bag[0], bag[1]] = [bag[1], bag[0]];
+        }
+      }
+      result.push(bag.shift());
+    }
+  } else if (mode === 'full') {
+    for (let i = 0; i < count; i += 1) {
+      result.push(pool[Math.floor(Math.random() * pool.length)]);
+    }
+  } else {
+    let prev = '';
+    for (let i = 0; i < count; i += 1) {
+      let ch = pool[Math.floor(Math.random() * pool.length)];
+      if (pool.length > 1 && ch === prev) {
+        const offset = 1 + Math.floor(Math.random() * (pool.length - 1));
+        ch = pool[(pool.indexOf(ch) + offset) % pool.length];
+      }
+      result.push(ch);
+      prev = ch;
+    }
+  }
+  return result.join('');
+}
+
+function saveSprintSettings() {
+  try {
+    localStorage.setItem(SPRINT_SETTINGS_KEY, JSON.stringify({ ...sprintSettings }));
+  } catch {
+    /* ignore */
+  }
+}
+
+function toggleSprintType(key) {
+  const enabled = ['lower', 'upper', 'digits', 'symbols'].filter((item) => sprintSettings[item]);
+  if (sprintSettings[key] && enabled.length === 1) {
+    toast('至少保留一种字符类型', 'info', 1500);
+    return;
+  }
+  sprintSettings[key] = !sprintSettings[key];
+}
+
+function adjustSprintCount(delta) {
+  sprintSettings.count = Math.min(200, Math.max(10, (Number(sprintSettings.count) || 30) + delta));
+}
+
+function keyLabel(char) {
+  if (char === ' ') return 'Space';
+  if (char === '\n') return 'Enter';
+  if (/[A-Z]/.test(char)) return `⇧${char}`;
+  return char;
+}
+
+function keyStatClass(item) {
+  if (item.accuracy >= 97) return 'is-good';
+  if (item.accuracy >= 90) return 'is-warn';
+  return 'is-bad';
+}
+
+function flashSprintWrong() {
+  sprintWrong.value = true;
+  if (sprintWrongTimer) window.clearTimeout(sprintWrongTimer);
+  sprintWrongTimer = window.setTimeout(() => {
+    sprintWrong.value = false;
+    sprintWrongTimer = null;
+  }, 180);
+}
+
+function recordKeyStat(char, correct, reactionMs) {
+  const reaction = Math.max(0, Math.round(reactionMs));
+  const stat = keyStats.value[char] || { correct: 0, errors: 0, totalMs: 0 };
+  if (correct) {
+    stat.correct += 1;
+    stat.totalMs += reaction;
+  } else {
+    stat.errors += 1;
+  }
+  keyStats.value = { ...keyStats.value, [char]: stat };
+
+  if (auth.isLoggedIn) {
+    const pending = pendingStats.value[char] || { correct: 0, errors: 0, totalMs: 0 };
+    if (correct) {
+      pending.correct += 1;
+      pending.totalMs += reaction;
+    } else {
+      pending.errors += 1;
+    }
+    pendingStats.value = { ...pendingStats.value, [char]: pending };
+    persistPendingStats();
+    scheduleStatsSync();
+  } else {
+    persistKeyStats();
+  }
+}
+
+function startSprint(options = {}) {
+  const count = Math.min(200, Math.max(10, Math.round(Number(sprintSettings.count) || 30)));
+  sprintSettings.count = count;
+  let pool =
+    Array.isArray(options.pool) && options.pool.length
+      ? [...options.pool]
+      : selectedSprintPool();
+  if (!pool.length) pool = [...SPRINT_KEY_SETS.lower];
+  saveSprintSettings();
+
+  sprintFocusMode.value = Boolean(options.pool?.length);
+  sprintSetupOpen.value = false;
+  sprintStatsOpen.value = false;
+  sprintText.value = buildSprintText(pool, sprintSettings.mode, count);
+  resetEngine(false);
+  sprintStarted.value = true;
+  charShownAt = performance.now();
+  nextTick(focusInput);
+}
+
+function openSprintSettings() {
+  sprintSetupOpen.value = true;
+  sprintStarted.value = false;
+  sprintText.value = '';
+  resetEngine(false);
+}
+
+function startWeakSprint() {
+  const pool = weakKeys.value.map((item) => item.char);
+  if (!pool.length) return;
+  startSprint({ pool });
+}
+
+function openSprintStatsFromResult() {
+  resultOpen.value = false;
+  sprintStatsOpen.value = true;
+}
+
+async function clearKeyStats() {
+  keyStats.value = {};
+  pendingStats.value = {};
+  if (statsSyncTimer) {
+    window.clearTimeout(statsSyncTimer);
+    statsSyncTimer = null;
+  }
+  if (auth.isLoggedIn) {
+    persistPendingStats();
+    if (statsFlushPromise) {
+      try {
+        await statsFlushPromise;
+      } catch {
+        /* ignore */
+      }
+    }
+    try {
+      await api('/key-stats', { method: 'DELETE' });
+      toast('键位统计已清空', 'info', 1500);
+    } catch (err) {
+      toast(err.message || '清空失败，请稍后再试', 'error');
+    }
+    return;
+  }
+  persistKeyStats();
+  toast('键位统计已清空', 'info', 1500);
+}
+
+function onSprintKeydown(event) {
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (sprintStatsOpen.value || resultOpen.value || finished.value) return;
+  if (event.key === 'Tab') {
+    event.preventDefault();
+    return;
+  }
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    if (!sprintSetupOpen.value) startSprint();
+    return;
+  }
+  if (sprintSetupOpen.value || !sprintStarted.value) return;
+  if (event.key === 'Backspace' || event.key === 'Enter' || event.key.length !== 1) {
+    if (event.key === 'Backspace' || event.key === 'Enter') event.preventDefault();
+    return;
+  }
+  event.preventDefault();
+  const expected = chars.value[index.value];
+  if (!expected) return;
+  startTimer();
+  const hitAt = performance.now();
+  if (event.key === expected) {
+    const reaction = Math.min(5000, Math.max(0, hitAt - charShownAt));
+    recordKeyStat(expected, true, reaction);
+    sprintReactionTotal.value += reaction;
+    sprintReactionCount.value += 1;
+    typed.value.push({ char: event.key, correct: true });
+    keystrokes.value += 1;
+    playKeySound(true);
+    charShownAt = performance.now();
+    if (index.value >= chars.value.length) finishSession();
+  } else {
+    errors.value += 1;
+    keystrokes.value += 1;
+    recordKeyStat(expected, false, 0);
+    playKeySound(false);
+    flashSprintWrong();
+  }
+}
+
+keyStats.value = {};
+pendingStats.value = {};
+refreshKeyStats();
+watch(() => auth.user?.id, refreshKeyStats);
+
 function imeCharClass(line, i) {
   const global = line.start + i;
   if (global < index.value) {
@@ -195,6 +647,14 @@ const liveWpm = computed(() =>
 const liveCpm = computed(() =>
   seconds.value > 0.05 ? Math.round(correctCount.value / (seconds.value / 60)) : 0
 );
+const liveKpm = computed(() =>
+  seconds.value > 0.05 ? Math.round(correctCount.value / (seconds.value / 60)) : 0
+);
+const sprintAvgMs = computed(() =>
+  sprintReactionCount.value
+    ? Math.round(sprintReactionTotal.value / sprintReactionCount.value)
+    : 0
+);
 const liveAccuracy = computed(() => {
   if (!keystrokes.value) return 100;
   const value = ((keystrokes.value - errors.value) / keystrokes.value) * 100;
@@ -203,8 +663,14 @@ const liveAccuracy = computed(() => {
 const progress = computed(() =>
   chars.value.length ? Math.min(100, (index.value / chars.value.length) * 100) : 0
 );
-const speedValue = computed(() => (metric.value === 'cpm' ? liveCpm.value : liveWpm.value));
-const speedUnit = computed(() => (metric.value === 'cpm' ? '字/分' : 'WPM'));
+const speedValue = computed(() => {
+  if (isKeySprint.value) return liveKpm.value;
+  return metric.value === 'cpm' ? liveCpm.value : liveWpm.value;
+});
+const speedUnit = computed(() => {
+  if (isKeySprint.value) return '键/分';
+  return metric.value === 'cpm' ? '字/分' : 'WPM';
+});
 const hasNext = computed(() => Boolean(session.value?.nextLevelId));
 const backPath = computed(() =>
   isCustom.value ? '/custom' : `/practice/${session.value?.categoryId || ''}`
@@ -213,15 +679,23 @@ const difficultyLabel = computed(() => {
   const difficulty = session.value?.level?.difficulty;
   return difficulty ? DIFFICULTY_LABELS[difficulty] : '';
 });
+const stageModeText = computed(() => {
+  if (finished.value) return '练习完成';
+  if (isKeySprint.value) return sprintSetupOpen.value ? '自定义练习' : started.value ? '找键输入中' : '等待开始';
+  return started.value ? '专注输入中' : '等待输入';
+});
 
 function focusInput() {
   if (loading.value || !session.value || finished.value) return;
+  if (isKeySprint.value && sprintSetupOpen.value) return;
   if (isIme.value) {
     const el = imeRef.value;
     el?.focus();
     if (el) el.setSelectionRange(el.value.length, el.value.length);
+    if (el && document.activeElement === el) focused.value = true;
   } else {
     inputRef.value?.focus();
+    if (inputRef.value && document.activeElement === inputRef.value) focused.value = true;
   }
 }
 
@@ -255,6 +729,15 @@ function resetEngine(focusAfter = true) {
   extra.value = null;
   submitting.value = false;
   startTs = 0;
+  sprintStarted.value = false;
+  sprintWrong.value = false;
+  sprintReactionTotal.value = 0;
+  sprintReactionCount.value = 0;
+  charShownAt = performance.now();
+  if (sprintWrongTimer) {
+    window.clearTimeout(sprintWrongTimer);
+    sprintWrongTimer = null;
+  }
   nextTick(() => {
     if (imeRef.value) imeRef.value.value = '';
     if (focusAfter) focusInput();
@@ -289,6 +772,10 @@ function backspace() {
 
 function onKeydown(event) {
   if (isIme.value) return;
+  if (isKeySprint.value) {
+    onSprintKeydown(event);
+    return;
+  }
   if (event.ctrlKey || event.metaKey || event.altKey) return;
   if (event.key === 'Tab') {
     event.preventDefault();
@@ -413,6 +900,7 @@ async function finishSession() {
   };
   resultOpen.value = true;
   focused.value = false;
+  flushPendingStats();
 
   if (auth.isLoggedIn) {
     submitting.value = true;
@@ -439,6 +927,11 @@ async function loadSession() {
   loading.value = true;
   loadError.value = '';
   session.value = null;
+  sprintSetupOpen.value = false;
+  sprintStarted.value = false;
+  sprintFocusMode.value = false;
+  sprintStatsOpen.value = false;
+  sprintText.value = '';
   resetEngine(false);
   try {
     if (isCustom.value) {
@@ -492,6 +985,13 @@ async function loadSession() {
       };
     }
     loading.value = false;
+    if (isKeySprint.value) {
+      sprintSetupOpen.value = true;
+      sprintStarted.value = false;
+      sprintFocusMode.value = false;
+      sprintStatsOpen.value = false;
+      sprintText.value = '';
+    }
     await nextTick();
     focusInput();
   } catch (err) {
@@ -501,6 +1001,10 @@ async function loadSession() {
 }
 
 function restart() {
+  if (isKeySprint.value) {
+    startSprint();
+    return;
+  }
   if (session.value?.isRandom) {
     loadSession();
     return;
@@ -515,6 +1019,10 @@ function toggleSetting(key, label) {
 }
 
 function retry() {
+  if (isKeySprint.value) {
+    startSprint();
+    return;
+  }
   if (session.value?.isRandom) {
     loadSession();
     return;
@@ -548,7 +1056,12 @@ function goLogin() {
 
 watch(() => route.fullPath, loadSession, { immediate: true });
 
-onUnmounted(stopTimer);
+onUnmounted(() => {
+  stopTimer();
+  if (sprintWrongTimer) window.clearTimeout(sprintWrongTimer);
+  if (statsSyncTimer) window.clearTimeout(statsSyncTimer);
+  flushPendingStats();
+});
 </script>
 
 <template>
@@ -580,6 +1093,7 @@ onUnmounted(stopTimer);
               <AppIcon :name="settings.sound ? 'volume' : 'volume-off'" :size="17" />
             </button>
             <button
+              v-if="!isKeySprint"
               class="btn-icon"
               type="button"
               :class="{ 'is-active': settings.showKeyboard }"
@@ -589,6 +1103,7 @@ onUnmounted(stopTimer);
               <AppIcon name="keyboard" :size="17" />
             </button>
             <button
+              v-if="!isKeySprint"
               class="btn-icon"
               type="button"
               :class="{ 'is-active': settings.fingerHints }"
@@ -596,6 +1111,15 @@ onUnmounted(stopTimer);
               @click="toggleSetting('fingerHints', '指法提示')"
             >
               <AppIcon name="finger" :size="17" />
+            </button>
+            <button
+              v-if="isKeySprint && (sprintSetupOpen || finished)"
+              class="btn-icon"
+              type="button"
+              title="键位统计"
+              @click="sprintStatsOpen = true"
+            >
+              <AppIcon name="chart" :size="17" />
             </button>
             <button class="btn-icon" type="button" title="重新开始（Esc）" @click="restart">
               <AppIcon name="refresh" :size="17" />
@@ -612,7 +1136,7 @@ onUnmounted(stopTimer);
               <span v-if="session.level" class="badge">第 {{ session.level.index }} 关</span>
               <span v-if="difficultyLabel" class="badge">{{ difficultyLabel }}</span>
               <span v-if="session.isRandom" class="badge badge-accent">每次随机</span>
-              <span class="badge">{{ isShuangpin ? '双拼编码直打' : isIme ? '输入法模式' : '键盘直打' }}</span>
+              <span class="badge">{{ isShuangpin ? '双拼编码直打' : isIme ? '输入法模式' : isKeySprint ? '找键反应' : '键盘直打' }}</span>
             </div>
             <h1>{{ session.title }}</h1>
             <p>{{ session.description }}</p>
@@ -635,7 +1159,7 @@ onUnmounted(stopTimer);
             <div class="live-value"><b>{{ liveAccuracy.toFixed(1) }}</b><i>%</i></div>
           </div>
           <div class="live-stat">
-            <span class="live-label">输入字符</span>
+            <span class="live-label">{{ isKeySprint ? '按键数' : '输入字符' }}</span>
             <div class="live-value"><b>{{ index }}</b><i>/ {{ chars.length }}</i></div>
           </div>
           <div class="live-stat">
@@ -656,13 +1180,113 @@ onUnmounted(stopTimer);
           <div class="stage-top">
             <span class="stage-mode">
               <span class="pulse-dot" :class="{ active: started && !finished }"></span>
-              {{ finished ? '练习完成' : started ? '专注输入中' : '等待输入' }}
+              {{ stageModeText }}
             </span>
             <span class="stage-count">{{ index }} / {{ chars.length }}</span>
           </div>
 
           <div class="stage-body">
-            <div v-if="isIme" ref="imeBoardRef" class="ime-board">
+            <div v-if="isKeySprint" class="sprint-board">
+              <div v-if="sprintSetupOpen" class="sprint-setup">
+                <header class="sprint-setup-head">
+                  <span class="eyebrow">Key Finder</span>
+                  <h2>找键反应</h2>
+                  <p>屏幕一次显示一个字符，用最快速度按下对应键。只有按对才进入下一个字符，按错会记入该键的易错统计。</p>
+                </header>
+                <div class="sprint-options">
+                  <div class="sprint-option">
+                    <span class="sprint-option-label">字符类型</span>
+                    <div class="chips">
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.lower }"
+                        @click="toggleSprintType('lower')"
+                      >小写 a-z</button>
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.upper }"
+                        @click="toggleSprintType('upper')"
+                      >大写 A-Z</button>
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.digits }"
+                        @click="toggleSprintType('digits')"
+                      >数字 0-9</button>
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.symbols }"
+                        @click="toggleSprintType('symbols')"
+                      >符号 !@#</button>
+                    </div>
+                  </div>
+                  <div class="sprint-option">
+                    <span class="sprint-option-label">出现方式</span>
+                    <div class="chips">
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.mode === 'random' }"
+                        @click="sprintSettings.mode = 'random'"
+                      >随机出现</button>
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.mode === 'unique' }"
+                        @click="sprintSettings.mode = 'unique'"
+                      >全键不重复</button>
+                      <button
+                        type="button"
+                        class="chip"
+                        :class="{ 'is-active': sprintSettings.mode === 'full' }"
+                        @click="sprintSettings.mode = 'full'"
+                      >完全随机</button>
+                    </div>
+                    <span class="sprint-option-note">{{ sprintModeNote }}</span>
+                  </div>
+                  <div class="sprint-option">
+                    <span class="sprint-option-label">字符数</span>
+                    <div class="sprint-count">
+                      <button type="button" class="sprint-step" @click="adjustSprintCount(-10)">−</button>
+                      <input v-model.number="sprintSettings.count" type="number" min="10" max="200" step="5" />
+                      <button type="button" class="sprint-step" @click="adjustSprintCount(10)">+</button>
+                    </div>
+                    <span class="sprint-option-note">本轮 {{ sprintSettings.count }} 个字符 · 可选 {{ sprintPoolSize }} 个键</span>
+                  </div>
+                </div>
+                <div class="sprint-setup-foot">
+                  <span class="sprint-setup-tip">建议手指停在基准键位，看到字符后立即出手。</span>
+                  <div class="sprint-setup-actions">
+                    <button class="btn btn-ghost" type="button" @click="sprintStatsOpen = true">
+                      <AppIcon name="chart" :size="15" /> 键位统计
+                    </button>
+                    <button class="btn btn-primary" type="button" @click="startSprint()">
+                      <AppIcon name="play" :size="15" /> 开始练习
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div v-else class="sprint-play">
+                <div class="sprint-focus" :class="{ 'is-wrong': sprintWrong, 'is-done': finished }">
+                  {{ finished ? '✓' : nextChar === ' ' ? 'Space' : nextChar }}
+                </div>
+                <div class="sprint-progress">
+                  <i :style="{ width: `${progress}%` }"></i>
+                </div>
+                <div class="sprint-play-meta">
+                  <span v-if="sprintFocusMode" class="badge badge-accent">易错键专项</span>
+                  <span>{{ index }} / {{ chars.length }}</span>
+                  <span v-if="sprintReactionCount">平均反应 {{ sprintAvgMs }} ms</span>
+                </div>
+                <button v-if="!finished" class="sprint-link" type="button" @click.stop="openSprintSettings">
+                  更改设置
+                </button>
+              </div>
+            </div>
+            <div v-else-if="isIme" ref="imeBoardRef" class="ime-board">
               <div
                 v-for="(line, li) in imeLines"
                 :key="line.start"
@@ -768,22 +1392,27 @@ onUnmounted(stopTimer);
             @blur="focused = false"
           ></textarea>
 
-          <div v-if="!focused && !finished" class="focus-cover" @click.stop="focusInput">
+          <div
+            v-if="!focused && !finished && !(isKeySprint && sprintSetupOpen)"
+            class="focus-cover"
+            @click.stop="focusInput"
+          >
             <span class="focus-pill"><AppIcon name="keyboard" :size="16" /> 点击继续输入</span>
           </div>
 
           <footer class="stage-foot">
             <span><kbd>Esc</kbd> 重新开始</span>
-            <span><kbd>Backspace</kbd> 退格纠错</span>
+            <span v-if="!isKeySprint"><kbd>Backspace</kbd> 退格纠错</span>
             <span v-if="isShuangpin">编码间空格分隔 · 零声母 = 首字母 + 韵母键</span>
             <span v-else-if="isIme">中文输入 · 键盘提示已隐藏</span>
+            <span v-else-if="isKeySprint">看到字符后按下对应键 · 按错不跳转，只记录易错键</span>
             <span v-else-if="variant === 'code'"><kbd>Enter</kbd> 换行</span>
             <span v-else>专注 · 准确 · 节奏</span>
           </footer>
         </section>
 
         <KeyBoard
-          v-if="!isIme && settings.showKeyboard"
+          v-if="!isIme && !isKeySprint && settings.showKeyboard"
           class="practice-keyboard"
           :compact="variant === 'english'"
           :next-char="nextChar"
@@ -798,6 +1427,64 @@ onUnmounted(stopTimer);
       </template>
     </div>
 
+    <AppModal
+      :open="sprintStatsOpen"
+      title="键位统计"
+      width="640px"
+      @close="sprintStatsOpen = false"
+    >
+      <div class="sprint-stats">
+        <div class="sprint-stats-summary">
+          <div class="sprint-stat-cell">
+            <span>记录按键</span>
+            <b>{{ totalKeyAttempts }}</b>
+          </div>
+          <div class="sprint-stat-cell">
+            <span>整体正确率</span>
+            <b>{{ overallKeyAccuracy }}<i>%</i></b>
+          </div>
+          <div class="sprint-stat-cell">
+            <span>强化键位</span>
+            <b>{{ weakKeys.length }}</b>
+          </div>
+        </div>
+        <div v-if="keyStatList.length" class="key-stat-grid">
+          <div
+            v-for="item in keyStatList"
+            :key="item.char"
+            class="key-stat"
+            :class="keyStatClass(item)"
+            :title="`${item.attempts} 次按键 · ${item.errors} 次按错`"
+          >
+            <b>{{ keyLabel(item.char) }}</b>
+            <span>{{ item.accuracy }}%</span>
+            <i>{{ item.avgMs ? `${item.avgMs} ms` : '—' }}</i>
+          </div>
+        </div>
+        <p v-else class="sprint-stats-empty">
+          还没有记录。完成一轮找键练习后，这里会显示每个键的正确率和平均反应时间。
+        </p>
+        <div v-if="weakKeys.length" class="sprint-weak-plan">
+          <div>
+            <strong>针对练习计划</strong>
+            <p>优先练习：{{ weakKeys.map((item) => keyLabel(item.char)).join(' · ') }}</p>
+          </div>
+          <button class="btn btn-primary" type="button" @click="startWeakSprint">
+            <AppIcon name="target" :size="15" /> 开始专项练习
+          </button>
+        </div>
+        <div class="sprint-stats-foot">
+          <span>未登录时保存在本机，登录后自动同步到账号。</span>
+          <button
+            class="sprint-clear"
+            type="button"
+            :disabled="!keyStatList.length"
+            @click="clearKeyStats"
+          >清空统计</button>
+        </div>
+      </div>
+    </AppModal>
+
     <ResultModal
       :open="resultOpen"
       :result="currentResult"
@@ -805,14 +1492,17 @@ onUnmounted(stopTimer);
       :loading="submitting"
       :is-logged-in="auth.isLoggedIn"
       :has-next="hasNext"
+      :show-stats="isKeySprint"
       :title="session?.title || ''"
       :category-name="session?.category?.name || ''"
-      :metric="metric"
+      :metric="isKeySprint ? 'cpm' : metric"
+      :unit-label="isKeySprint ? '键 / 分钟' : ''"
       @retry="retry"
       @next="goNext"
       @close="closeResult"
       @login="goLogin"
       @leaderboard="goLeaderboard"
+      @stats="openSprintStatsFromResult"
     />
   </main>
 </template>
@@ -1696,5 +2386,406 @@ onUnmounted(stopTimer);
   height: 30px;
   border-radius: 6px;
   font-size: 11px;
+}
+
+/* ===== 找键反应模式 ===== */
+.sprint-board {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.sprint-setup {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sprint-setup-head .eyebrow {
+  font-size: 10px;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.sprint-setup-head h2 {
+  margin-top: 2px;
+  font-family: var(--font-display);
+  font-size: 22px;
+  font-weight: 600;
+}
+
+.sprint-setup-head p {
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+}
+
+.sprint-options {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.sprint-option {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.sprint-option-label {
+  flex: none;
+  width: 64px;
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  color: var(--faint);
+}
+
+.sprint-option .chips {
+  margin: 0;
+}
+
+.sprint-option .chip {
+  height: 28px;
+  padding: 0 12px;
+  font-size: 11.5px;
+}
+
+.sprint-option-note {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.sprint-count {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.sprint-count input {
+  width: 62px;
+  height: 28px;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  outline: none;
+}
+
+.sprint-step {
+  width: 28px;
+  height: 28px;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  transition: color 0.2s ease, background 0.2s ease;
+}
+
+.sprint-step:hover {
+  color: var(--accent);
+  background: var(--surface-3);
+}
+
+.sprint-setup-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 2px;
+}
+
+.sprint-setup-tip {
+  font-size: 11px;
+  color: var(--faint);
+}
+
+.sprint-setup-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.sprint-play {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.sprint-focus {
+  font-family: var(--font-mono);
+  font-size: clamp(76px, 11vw, 128px);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--accent-strong);
+  text-shadow: 0 0 46px rgba(240, 179, 90, 0.22);
+  user-select: none;
+  transition: color 0.1s ease;
+}
+
+.sprint-focus.is-wrong {
+  color: var(--coral);
+  animation: sprintShake 0.18s ease;
+}
+
+.sprint-focus.is-done {
+  font-size: 72px;
+  color: var(--mint);
+}
+
+@keyframes sprintShake {
+  0%,
+  100% {
+    transform: translateX(0);
+  }
+
+  25% {
+    transform: translateX(-7px);
+  }
+
+  75% {
+    transform: translateX(7px);
+  }
+}
+
+.sprint-progress {
+  width: min(420px, 70%);
+  height: 3px;
+  border-radius: 99px;
+  background: var(--line);
+  overflow: hidden;
+}
+
+.sprint-progress i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--accent);
+  transition: width 0.12s linear;
+}
+
+.sprint-play-meta {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.sprint-play-meta .badge {
+  font-family: var(--font-sans);
+}
+
+.sprint-link {
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 12px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.sprint-link:hover {
+  color: var(--accent);
+}
+
+.sprint-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sprint-stats-summary {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 10px;
+}
+
+.sprint-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.sprint-stat-cell span {
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  color: var(--faint);
+}
+
+.sprint-stat-cell b {
+  font-family: var(--font-mono);
+  font-size: 20px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.sprint-stat-cell b i {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--faint);
+  margin-left: 1px;
+}
+
+.key-stat-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
+  gap: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+.key-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 9px 6px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.key-stat b {
+  font-family: var(--font-mono);
+  font-size: 16px;
+  line-height: 1.15;
+  color: var(--text);
+}
+
+.key-stat span {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.key-stat i {
+  font-style: normal;
+  font-size: 10px;
+  color: var(--faint);
+}
+
+.key-stat.is-good {
+  border-color: rgba(99, 216, 182, 0.28);
+}
+
+.key-stat.is-warn {
+  border-color: rgba(240, 179, 90, 0.35);
+}
+
+.key-stat.is-bad {
+  border-color: rgba(255, 139, 126, 0.4);
+  background: var(--coral-soft);
+}
+
+.sprint-stats-empty {
+  padding: 18px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 10px;
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--muted);
+  text-align: center;
+}
+
+.sprint-weak-plan {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid rgba(240, 179, 90, 0.28);
+  background: var(--accent-soft);
+}
+
+.sprint-weak-plan strong {
+  font-size: 12.5px;
+  color: var(--accent);
+}
+
+.sprint-weak-plan p {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.sprint-weak-plan .btn {
+  flex: none;
+}
+
+.sprint-stats-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 10.5px;
+  color: var(--faint);
+}
+
+.sprint-clear {
+  border: 0;
+  background: transparent;
+  color: var(--faint);
+  font-size: 11px;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.sprint-clear:hover:not(:disabled) {
+  color: var(--coral);
+}
+
+.sprint-clear:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+@media (max-width: 640px) {
+  .sprint-option {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .sprint-option-label {
+    width: auto;
+  }
+
+  .sprint-setup-foot {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .sprint-setup-actions {
+    justify-content: flex-end;
+  }
+
+  .sprint-weak-plan {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 </style>

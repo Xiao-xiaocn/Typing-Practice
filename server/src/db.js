@@ -93,6 +93,21 @@ async function createPlans() {
   });
 }
 
+async function createKeyStats() {
+  if (await db.schema.hasTable('key_stats')) return;
+  await db.schema.createTable('key_stats', (t) => {
+    t.increments('id').primary();
+    t.integer('user_id').notNullable();
+    t.string('key_char', 8).notNullable();
+    t.integer('correct').notNullable().defaultTo(0);
+    t.integer('errors').notNullable().defaultTo(0);
+    t.bigInteger('total_ms').notNullable().defaultTo(0);
+    t.bigInteger('updated_at').notNullable();
+    t.unique(['user_id', 'key_char']);
+    t.index(['user_id']);
+  });
+}
+
 export async function initDb() {
   if (config.db.client === 'better-sqlite3') {
     fs.mkdirSync(path.resolve(__dirname, '../data'), { recursive: true });
@@ -103,6 +118,7 @@ export async function initDb() {
   await createResults();
   await createTexts();
   await createPlans();
+  await createKeyStats();
 
   // 同步内置关卡：新增缺失关卡、更新排序，但不覆盖管理端已编辑的标题/正文
   const existingRows = await db('levels').select('id', 'idx');
@@ -163,6 +179,7 @@ async function removeLegacyDemoAdmin() {
     await trx('results').where({ user_id: legacy.id }).delete();
     await trx('texts').where({ user_id: legacy.id }).delete();
     await trx('plans').where({ user_id: legacy.id }).delete();
+    await trx('key_stats').where({ user_id: legacy.id }).delete();
     await trx('users').where({ id: legacy.id }).delete();
   });
   console.log('[db] 已移除使用默认密码的演示管理员账号');

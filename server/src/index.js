@@ -12,6 +12,7 @@ import resultRoutes from './routes/results.js';
 import leaderboardRoutes from './routes/leaderboard.js';
 import textRoutes from './routes/texts.js';
 import planRoutes from './routes/plans.js';
+import keyStatRoutes from './routes/key-stats.js';
 import adminRoutes from './routes/admin.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -52,6 +53,7 @@ app.use('/api/results', resultRoutes);
 app.use('/api/leaderboard', leaderboardRoutes);
 app.use('/api/texts', textRoutes);
 app.use('/api/plans', planRoutes);
+app.use('/api/key-stats', keyStatRoutes);
 app.use('/api/admin', adminRoutes);
 
 app.use('/api', (_req, res) => {
