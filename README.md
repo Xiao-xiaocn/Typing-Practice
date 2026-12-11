@@ -82,11 +82,29 @@ npm start       # 启动 API，同时托管 web/dist
 | `DB_NAME` | `keyflow` | 数据库名 |
 | `GITHUB_CLIENT_ID` | 空 | GitHub OAuth App Client ID |
 | `GITHUB_CLIENT_SECRET` | 空 | GitHub OAuth App Secret |
+| `GITHUB_CALLBACK_URL` | `http://localhost:${PORT}/api/auth/github/callback` | OAuth 回调地址，生产环境必须设为 API 域名 |
+
+前端可选配置 `web/.env`：
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `VITE_API_BASE` | 空 | API 根地址；留空使用同源 `/api`，分域部署时填写如 `https://api.example.com` |
+
+API 跨域默认只允许 `FRONTEND_URL` 与本地开发地址（`localhost:5173`、`localhost:3001`），其他来源不会返回 CORS 响应头。
 
 GitHub OAuth 回调地址填写：
 
 ```text
+# 本地
 http://localhost:3001/api/auth/github/callback
+# 生产
+https://你的API域名/api/auth/github/callback
+```
+
+生产环境必须在 `server/.env` 中同步设置：
+
+```env
+GITHUB_CALLBACK_URL=https://你的API域名/api/auth/github/callback
 ```
 
 未配置 GitHub OAuth 时，点击登录页的 GitHub 按钮会提示未启用。
@@ -355,6 +373,23 @@ Typing Practice/
 4. 使用 Nginx 等反向代理时，将全部请求转发到 Node 服务即可；前端为 History 路由，需要回退到 `index.html`
 5. GitHub OAuth 的 callback 地址需与 `GITHUB_CALLBACK_URL` / 实际域名一致
 6. 生产环境建议使用 MySQL 或 PostgreSQL，并定期备份数据
+
+### 前后端分域部署
+
+如果前端与 API 不在同一个域名：
+
+1. 服务端设置 `FRONTEND_URL=https://你的前端域名`（同时作为允许的 CORS 来源）
+2. 前端构建前设置 `VITE_API_BASE=https://你的 API 域名`，例如：
+
+```bash
+# Windows PowerShell
+$env:VITE_API_BASE='https://api.example.com'; npm run build
+# macOS / Linux
+VITE_API_BASE=https://api.example.com npm run build
+```
+
+3. GitHub OAuth 的回调地址仍指向 API 域名：`https://api.example.com/api/auth/github/callback`
+4. 若前后端同域部署（Express 托管 `web/dist`），`VITE_API_BASE` 留空即可
 
 ---
 

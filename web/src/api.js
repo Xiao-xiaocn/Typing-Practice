@@ -1,4 +1,9 @@
 const TOKEN_KEY = 'keyflow_token';
+const API_BASE = String(import.meta.env.VITE_API_BASE || '').replace(/\/+$/, '');
+
+export function apiUrl(path) {
+  return `${API_BASE}/api${path}`;
+}
 
 export const tokenStore = {
   get() {
@@ -40,7 +45,7 @@ export async function api(path, options = {}) {
 
   let response;
   try {
-    response = await fetch(`/api${path}`, {
+    response = await fetch(apiUrl(path), {
       method: options.method || 'GET',
       headers,
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,

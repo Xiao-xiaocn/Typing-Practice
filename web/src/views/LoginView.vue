@@ -4,7 +4,7 @@ import { useRoute, useRouter } from 'vue-router';
 import AppIcon from '../components/AppIcon.vue';
 import AuthLayout from '../components/AuthLayout.vue';
 import { useAuthStore } from '../stores/auth';
-import { api } from '../api';
+import { api, apiUrl } from '../api';
 import { toast } from '../lib/toast';
 
 const auth = useAuthStore();
@@ -49,7 +49,7 @@ function githubLogin() {
     toast('GitHub 登录尚未配置，请使用邮箱登录', 'info');
     return;
   }
-  window.location.href = '/api/auth/github';
+  window.location.href = apiUrl('/auth/github');
 }
 </script>
 

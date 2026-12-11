@@ -19,7 +19,26 @@ const serverRoot = path.resolve(__dirname, '..');
 
 const app = express();
 app.disable('x-powered-by');
-app.use(cors());
+
+const normalizeOrigin = (value) => String(value || '').replace(/\/+$/, '');
+const allowedOrigins = new Set([
+  normalizeOrigin(config.frontendUrl),
+  `http://localhost:${config.port}`,
+  `http://127.0.0.1:${config.port}`,
+  'http://localhost:5173',
+  'http://127.0.0.1:5173',
+]);
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      if (!origin || allowedOrigins.has(normalizeOrigin(origin))) {
+        return callback(null, true);
+      }
+      return callback(null, false);
+    },
+  })
+);
 app.use(express.json({ limit: '1mb' }));
 app.use(attachUser);
 

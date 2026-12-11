@@ -37,12 +37,147 @@ const submitting = ref(false);
 
 const inputRef = ref(null);
 const imeRef = ref(null);
+const imeBoardRef = ref(null);
+const engBoardRef = ref(null);
 let timerId = null;
 let startTs = 0;
 
 const isCustom = computed(() => route.name === 'custom-practice');
 const chars = computed(() => Array.from(session.value?.text || ''));
 const index = computed(() => typed.value.length);
+
+const IME_MAX_LINE = 28;
+const ENG_MAX_LINE = 60;
+
+function splitTextLines(text, maxChars, locale) {
+  const all = Array.from(text);
+  if (!all.length) return [{ start: 0, end: 0, chars: [] }];
+
+  const count = Math.max(1, Math.ceil(all.length / maxChars));
+  const target = Math.ceil(all.length / count);
+  const isPunct = (value) =>
+    /^[，。！？；：、,.!?;:…—"'”’）】》〉」』]$/.test(value);
+  const isSpace = (value) => /^\s+$/.test(value);
+  const lines = [];
+
+  let segmenter = null;
+  try {
+    segmenter = new Intl.Segmenter(locale, { granularity: 'word' });
+  } catch {
+    segmenter = null;
+  }
+
+  if (!segmenter) {
+    for (let start = 0; start < all.length; start += target) {
+      const end = Math.min(start + target, all.length);
+      lines.push(all.slice(start, end));
+    }
+  } else {
+    const atoms = [];
+    for (const { segment } of segmenter.segment(text)) {
+      const chars = Array.from(segment);
+      if (chars.length > target) {
+        for (let i = 0; i < chars.length; i += target) {
+          atoms.push(chars.slice(i, i + target).join(''));
+        }
+      } else {
+        atoms.push(segment);
+      }
+    }
+
+    let current = '';
+    for (const atom of atoms) {
+      const currentLength = Array.from(current).length;
+      const atomLength = Array.from(atom).length;
+      if (
+        current &&
+        currentLength + atomLength > target &&
+        !isPunct(atom) &&
+        !isSpace(atom)
+      ) {
+        lines.push(Array.from(current));
+        current = atom;
+      } else {
+        current += atom;
+      }
+    }
+    if (current) lines.push(Array.from(current));
+  }
+
+  let cursor = 0;
+  return lines.map((chars) => {
+    const start = cursor;
+    cursor += chars.length;
+    return { start, end: cursor, chars };
+  });
+}
+
+const imeLines = computed(() =>
+  splitTextLines(session.value?.text || '', IME_MAX_LINE, 'zh')
+);
+const engLines = computed(() =>
+  splitTextLines(session.value?.text || '', ENG_MAX_LINE, 'en')
+);
+const activeLineIndex = computed(() => {
+  const found = imeLines.value.findIndex((line) => index.value < line.end);
+  return found === -1 ? imeLines.value.length - 1 : found;
+});
+const activeLine = computed(() => imeLines.value[activeLineIndex.value]);
+const engActiveLineIndex = computed(() => {
+  const found = engLines.value.findIndex((line) => index.value < line.end);
+  return found === -1 ? engLines.value.length - 1 : found;
+});
+function typedForLine(line) {
+  return typed.value.slice(line.start, Math.min(index.value, line.end));
+}
+const activeLineWrong = computed(() => {
+  const line = activeLine.value;
+  if (!line) return 0;
+  return typed.value.slice(line.start, line.end).filter((item) => !item.correct).length;
+});
+
+function imeCharClass(line, i) {
+  const global = line.start + i;
+  if (global < index.value) {
+    return typed.value[global]?.correct ? 'is-correct' : 'is-wrong';
+  }
+  if (global === index.value) return 'is-current';
+  return 'is-pending';
+}
+
+function imeLineChar(line, i) {
+  const global = line.start + i;
+  if (global < index.value && typed.value[global]) return typed.value[global].char;
+  return line.chars[i];
+}
+
+function keepActiveLineVisible(boardRef) {
+  const board = boardRef.value;
+  if (!board) return;
+  const active = board.querySelector('.ime-pair.is-active');
+  if (!active) return;
+  const boardRect = board.getBoundingClientRect();
+  const activeRect = active.getBoundingClientRect();
+  const top = activeRect.top - boardRect.top + board.scrollTop;
+  const bottom = top + activeRect.height;
+  const pad = 10;
+  if (top < board.scrollTop + pad) {
+    board.scrollTop = Math.max(0, top - pad);
+  } else if (bottom > board.scrollTop + board.clientHeight - pad) {
+    board.scrollTop = bottom - board.clientHeight + pad;
+  }
+}
+
+watch(activeLineIndex, () => {
+  if (!isIme.value) return;
+  nextTick(() => keepActiveLineVisible(imeBoardRef));
+});
+
+watch(engActiveLineIndex, () => {
+  if (variant.value !== 'english') return;
+  nextTick(() => keepActiveLineVisible(engBoardRef));
+});
+
 const nextChar = computed(() => chars.value[index.value] || '');
 const isShuangpin = computed(() => Boolean(session.value?.tokens?.length));
 const isIme = computed(() => session.value?.inputMode === 'ime');
@@ -81,8 +216,13 @@ const difficultyLabel = computed(() => {
 
 function focusInput() {
   if (loading.value || !session.value || finished.value) return;
-  if (isIme.value) imeRef.value?.focus();
-  else inputRef.value?.focus();
+  if (isIme.value) {
+    const el = imeRef.value;
+    el?.focus();
+    if (el) el.setSelectionRange(el.value.length, el.value.length);
+  } else {
+    inputRef.value?.focus();
+  }
 }
 
 function stopTimer() {
@@ -172,43 +312,79 @@ function onKeydown(event) {
   pushChar(ch);
 }
 
-function syncImeValue() {
-  const el = imeRef.value;
-  if (!el || finished.value || !session.value) return;
-  const raw = Array.from(el.value);
-  const limited = raw.slice(0, chars.value.length);
-  if (limited.length !== raw.length) el.value = limited.join('');
-  if (!limited.length) {
-    typed.value = [];
-    mismatchCount.value = 0;
+function setImeInput(el, lineStart) {
+  if (!el) {
+    if (imeRef.value && !document.contains(imeRef.value)) imeRef.value = null;
+    return;
+  }
+  imeRef.value = el;
+  const key = String(lineStart);
+  if (el.dataset.imeLine === key) return;
+  el.dataset.imeLine = key;
+  const line = activeLine.value;
+  el.value = typed.value
+    .slice(line.start, index.value)
+    .map((item) => item.char)
+    .join('');
+  nextTick(() => {
+    if (!imeRef.value) return;
+    imeRef.value.focus();
+    imeRef.value.setSelectionRange(imeRef.value.value.length, imeRef.value.value.length);
+  });
+}
+
+function applyImeValue(value) {
+  if (finished.value || !session.value) return;
+  const line = activeLine.value;
+  const raw = Array.from(value).slice(0, line.chars.length);
+  if (imeRef.value && raw.length !== Array.from(value).length) {
+    imeRef.value.value = raw.join('');
+  }
+  if (!raw.length) {
+    typed.value = typed.value.slice(0, line.start);
+    mismatchCount.value = typed.value.filter((item) => !item.correct).length;
     return;
   }
   startTimer();
   const prevLength = typed.value.length;
-  const nextTyped = limited.map((ch, i) => ({
+  const nextTyped = raw.map((ch, i) => ({
     char: ch,
-    correct: ch === chars.value[i],
+    correct: ch === line.chars[i],
   }));
-  if (limited.length > prevLength) {
-    keystrokes.value += limited.length - prevLength;
-    for (let i = prevLength; i < limited.length; i += 1) {
-      if (limited[i] !== chars.value[i]) errors.value += 1;
+  typed.value = typed.value.slice(0, line.start).concat(nextTyped);
+  const nextLength = typed.value.length;
+  if (nextLength > prevLength) {
+    keystrokes.value += nextLength - prevLength;
+    for (let i = prevLength; i < nextLength; i += 1) {
+      if (!typed.value[i].correct) errors.value += 1;
     }
     playKeySound(true);
   }
-  typed.value = nextTyped;
-  const wrong = nextTyped.filter((item) => !item.correct).length;
-  mismatchCount.value = wrong;
-  if (limited.length === chars.value.length && wrong === 0) finishSession();
+  mismatchCount.value = typed.value.filter((item) => !item.correct).length;
+  if (nextLength === chars.value.length && mismatchCount.value === 0) finishSession();
 }
 
 function onImeInput(event) {
   if (event.isComposing) return;
-  syncImeValue();
+  applyImeValue(event.target.value);
 }
 
-function onCompositionEnd() {
-  nextTick(syncImeValue);
+function onCompositionEnd(event) {
+  const value = event.target.value;
+  const start = activeLine.value.start;
+  nextTick(() => {
+    if (activeLine.value.start === start) applyImeValue(value);
+  });
+}
+
+function onImeKeydown(event) {
+  if (event.key !== 'Backspace' || event.isComposing) return;
+  const line = activeLine.value;
+  const el = imeRef.value;
+  if (!el || el.value || line.start === 0) return;
+  event.preventDefault();
+  typed.value = typed.value.slice(0, line.start - 1);
+  mismatchCount.value = typed.value.filter((item) => !item.correct).length;
 }
 
 async function finishSession() {
@@ -486,8 +662,85 @@ onUnmounted(stopTimer);
           </div>
 
           <div class="stage-body">
+            <div v-if="isIme" ref="imeBoardRef" class="ime-board">
+              <div
+                v-for="(line, li) in imeLines"
+                :key="line.start"
+                class="ime-pair"
+                :class="{ 'is-active': li === activeLineIndex }"
+              >
+                <div class="ime-line">
+                  <div class="ime-line-text">
+                    <span
+                      v-for="(ch, ci) in line.chars"
+                      :key="ci"
+                      class="ime-char"
+                      :class="imeCharClass(line, ci)"
+                    >{{ ch === '\n' ? '↵' : imeLineChar(line, ci) }}</span>
+                  </div>
+                </div>
+                <div v-if="li === activeLineIndex && !finished" class="ime-line is-input-row">
+                  <div class="ime-entry-main">
+                    <input
+                      :ref="(el) => setImeInput(el, line.start)"
+                      class="ime-input"
+                      type="text"
+                      placeholder="在此输入本行文字…"
+                      autocomplete="off"
+                      autocapitalize="off"
+                      spellcheck="false"
+                      @input="onImeInput"
+                      @compositionend="onCompositionEnd"
+                      @keydown="onImeKeydown"
+                      @keydown.esc.prevent="restart"
+                      @keydown.enter.prevent
+                      @focus="focused = true"
+                      @blur="focused = false"
+                    />
+                  </div>
+                  <span v-if="activeLineWrong" class="ime-warn">
+                    {{ activeLineWrong }} 处待修正
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="variant === 'english'" ref="engBoardRef" class="ime-board eng-board">
+              <div
+                v-for="(line, li) in engLines"
+                :key="line.start"
+                class="ime-pair"
+                :class="{ 'is-active': li === engActiveLineIndex }"
+              >
+                <div class="ime-line">
+                  <div class="eng-line-text">
+                    <span
+                      v-for="(ch, ci) in line.chars"
+                      :key="ci"
+                      class="ime-char"
+                      :class="imeCharClass(line, ci)"
+                    >{{ ch === '\n' ? '↵' : imeLineChar(line, ci) }}</span>
+                  </div>
+                </div>
+                <div v-if="li === engActiveLineIndex && !finished" class="ime-line is-input-row">
+                  <div class="ime-entry-main is-active">
+                    <div class="eng-typed">
+                      <span
+                        v-for="(item, ti) in typedForLine(line)"
+                        :key="ti"
+                        class="ime-char"
+                        :class="item.correct ? 'is-correct' : 'is-wrong'"
+                      >{{ item.char }}</span>
+                      <span class="eng-caret" aria-hidden="true"></span>
+                      <span v-if="!typedForLine(line).length" class="eng-hint">
+                        开始输入本行…
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
             <ShuangpinBoard
-              v-if="isShuangpin"
+              v-else-if="isShuangpin"
               :tokens="session.tokens"
               :typed="typed"
               :index="index"
@@ -515,29 +768,6 @@ onUnmounted(stopTimer);
             @blur="focused = false"
           ></textarea>
 
-          <div v-if="isIme" class="ime-area">
-            <div class="ime-head">
-              <span class="ime-label"><AppIcon name="hanzi" :size="15" /> 输入区 · 支持拼音输入法</span>
-              <span v-if="mismatchCount" class="ime-warn">{{ mismatchCount }} 处待修正</span>
-            </div>
-            <input
-              ref="imeRef"
-              class="ime-input"
-              type="text"
-              :maxlength="chars.length"
-              placeholder="在此输入上方文字…"
-              autocomplete="off"
-              autocapitalize="off"
-              spellcheck="false"
-              @input="onImeInput"
-              @compositionend="onCompositionEnd"
-              @focus="focused = true"
-              @blur="focused = false"
-              @keydown.esc.prevent="restart"
-              @keydown.enter.prevent
-            />
-          </div>
-
           <div v-if="!focused && !finished" class="focus-cover" @click.stop="focusInput">
             <span class="focus-pill"><AppIcon name="keyboard" :size="16" /> 点击继续输入</span>
           </div>
@@ -555,6 +785,7 @@ onUnmounted(stopTimer);
         <KeyBoard
           v-if="!isIme && settings.showKeyboard"
           class="practice-keyboard"
+          :compact="variant === 'english'"
           :next-char="nextChar"
           :finger-hints="settings.fingerHints"
           :shuangpin-hints="isShuangpin"
@@ -797,32 +1028,114 @@ onUnmounted(stopTimer);
   overflow: hidden;
 }
 
-.ime-area {
-  margin: 14px 26px 0;
-  padding: 14px 16px;
-  border-radius: var(--radius);
-  border: 1px dashed rgba(240, 179, 90, 0.3);
-  background: rgba(240, 179, 90, 0.035);
-}
-
-.ime-head {
+.ime-board {
+  height: 100%;
+  min-height: 0;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  margin-bottom: 8px;
+  flex-direction: column;
+  justify-content: flex-start;
+  gap: 8px;
+  padding: 2px 0;
+  overflow-y: auto;
+  scrollbar-width: none;
 }
 
-.ime-label {
-  display: inline-flex;
+.ime-board::-webkit-scrollbar {
+  display: none;
+}
+
+.ime-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  transition: background 0.2s var(--ease);
+}
+
+.ime-pair:not(.is-active) {
+  padding: 2px 10px;
+}
+
+.ime-pair.is-active {
+  background: var(--surface-2);
+}
+
+.ime-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.ime-line.is-input-row {
   align-items: center;
-  gap: 6px;
-  font-size: 10.5px;
-  color: var(--accent);
-  letter-spacing: 0.04em;
+  margin-top: 2px;
+}
+
+.ime-line-text {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-sans);
+  font-size: clamp(20px, 2.2vw, 28px);
+  line-height: 1.55;
+  letter-spacing: 0.09em;
+  word-break: break-all;
+  color: var(--typing-pending);
+}
+
+.ime-char {
+  border-radius: 3px;
+  transition: color 0.1s ease;
+  color: var(--typing-pending);
+}
+
+.ime-char.is-pending {
+  color: var(--typing-pending);
+}
+
+.ime-char.is-correct {
+  color: var(--typing-correct);
+}
+
+.ime-char.is-wrong {
+  color: var(--coral);
+  background: var(--coral-soft);
+  text-decoration: underline;
+  text-decoration-color: var(--coral);
+  text-underline-offset: 4px;
+}
+
+.ime-char.is-current {
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  box-shadow: inset 0 -2px 0 var(--accent);
+  animation: imeCaretPulse 1.2s ease-in-out infinite;
+}
+
+@keyframes imeCaretPulse {
+  0%,
+  100% {
+    box-shadow: inset 0 -2px 0 rgba(240, 179, 90, 0.85);
+  }
+
+  50% {
+    box-shadow: inset 0 -2px 0 rgba(240, 179, 90, 0.3);
+  }
+}
+
+.ime-entry-main {
+  flex: 1;
+  min-width: 0;
+  border-bottom: 2px solid var(--line-strong);
+  transition: border-color 0.2s var(--ease);
+}
+
+.ime-entry-main:focus-within {
+  border-color: var(--accent);
 }
 
 .ime-warn {
+  flex: none;
   font-size: 10.5px;
   color: var(--coral);
 }
@@ -832,17 +1145,81 @@ onUnmounted(stopTimer);
   border: 0;
   background: transparent;
   outline: none;
-  font-family: var(--font-mono);
-  font-size: 17px;
-  letter-spacing: 0.04em;
+  font-family: var(--font-sans);
+  font-size: clamp(20px, 2.2vw, 28px);
+  line-height: 1.55;
+  letter-spacing: 0.09em;
   color: var(--text);
-  padding: 2px 0;
+  padding: 2px 0 4px;
 }
 
 .ime-input::placeholder {
   color: var(--faint);
-  font-size: 13px;
   font-family: var(--font-sans);
+  font-size: 0.62em;
+  letter-spacing: 0.04em;
+}
+
+.eng-board .eng-line-text,
+.eng-board .eng-typed {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--font-mono);
+  font-size: clamp(17px, 1.6vw, 21px);
+  line-height: 1.8;
+  letter-spacing: 0.015em;
+  color: var(--typing-pending);
+  white-space: pre-wrap;
+  word-break: normal;
+  overflow-wrap: break-word;
+}
+
+.eng-board .eng-typed {
+  color: var(--text);
+  padding: 2px 0 4px;
+}
+
+.eng-board .ime-pair {
+  padding: 2px 8px;
+  gap: 1px;
+}
+
+.eng-board .ime-line.is-input-row {
+  margin-top: 0;
+}
+
+.eng-caret {
+  display: inline-block;
+  width: 2px;
+  height: 1.05em;
+  margin-left: 1px;
+  background: var(--accent);
+  vertical-align: -0.12em;
+  animation: engCaretBlink 1.05s steps(1) infinite;
+}
+
+@keyframes engCaretBlink {
+  0%,
+  45% {
+    opacity: 1;
+  }
+
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+.eng-hint {
+  margin-left: 6px;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+  color: var(--faint);
+}
+
+.ime-entry-main.is-active {
+  border-color: var(--accent);
 }
 
 .focus-cover {
@@ -938,9 +1315,6 @@ onUnmounted(stopTimer);
   }
   .stage-foot {
     padding: 12px 20px 14px;
-  }
-  .ime-area {
-    margin: 12px 16px 0;
   }
 }
 
@@ -1074,12 +1448,6 @@ onUnmounted(stopTimer);
     flex: none;
     padding: 8px 22px 10px;
     gap: 4px 18px;
-  }
-
-  .ime-area {
-    flex: none;
-    margin: 8px 22px 0;
-    padding: 10px 14px;
   }
 
   .practice-keyboard {
@@ -1321,5 +1689,12 @@ onUnmounted(stopTimer);
   .practice-keyboard :deep(.kb-row) {
     gap: 3px;
   }
+}
+
+/* 英文逐行模式使用紧凑键盘，给提示/输入行留出高度 */
+.practice-keyboard.is-compact :deep(.key) {
+  height: 30px;
+  border-radius: 6px;
+  font-size: 11px;
 }
 </style>
